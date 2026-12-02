@@ -25,7 +25,13 @@ const FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// Where the launcher installs the runtime and keeps settings, caches and saves:
+/// `VICTORY_UNIFIED_HOME` if set (a separate test install), else
+/// `%LOCALAPPDATA%\VIctoryUnified\renderer-preview`.
 pub fn data_home() -> io::Result<PathBuf> {
+    if let Some(home) = std::env::var_os("VICTORY_UNIFIED_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(|path| PathBuf::from(path).join("VIctoryUnified").join("renderer-preview"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))

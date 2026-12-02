@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -3039,6 +3039,33 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+/// PC-native memory, steps 2 to 2c: whether `runs`, the `prepared`-th
+/// submission, must settle the flights in the air first. A title buffer copy
+/// done on the CPU (not one the card steps take, `taken`) into a copy that
+/// has one side, in card memory the CPU writes, would write it under flights
+/// that may still read it (a two-sided copy's sends keep that in order; a
+/// one-sided copy has none). Not if the copy was made after the submission
+/// before this one was prepared: no flight in the air can name it. Rare
+/// otherwise: such copies go on the card at their place (`place.rs`).
+fn bar_must_settle(runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool, prepared: u64) -> Option<usize> {
+    if !crate::ownership::bar_copies() {
+        return None;
+    }
+    let named = runs.iter().any(|l| {
+        l.deferred().copies.iter().enumerate().any(|(i, s)| match *s {
+            Step::Copy(dst, _, len) => {
+                !taken(l, i) && crate::shadow::bar_title_born(dst, len).is_some_and(|born| born + 1 < prepared)
+            }
+            _ => false,
+        })
+    });
+    if named && flying() {
+        crate::ownership::bar_settled();
+        return Some(WHY_RUN);
+    }
+    None
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -5485,8 +5512,13 @@ impl Host {
         }
     }
 
-    /// Runs closed lists and waits for them, and with [`late`] for
-    /// everything sent to the card before them, which is settled first.
+    /// The queue's timestamp ticks a second.
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1)
+    }
+
+    /// Runs closed lists after the title queue and waits for them.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
@@ -5663,8 +5695,9 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            h.lists.push(Some(check));
+        let check = card.as_ref().and_then(|c| c.check.clone());
+        if let Some(check) = &check {
+            h.lists.push(Some(check.clone()));
         }
         // The plan goes with its flight before the card can reach it.
         if let Some(card) = card {
@@ -5704,9 +5737,15 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
-        if let Some([front, behind]) = self.span_lists() {
-            h.lists.insert(0, Some(front));
-            h.lists.push(Some(behind));
+        if let Some(set) = self.span_lists() {
+            let mid_at = check
+                .as_ref()
+                .and_then(|c| h.lists.iter().position(|l| l.as_ref() == Some(c)))
+                .unwrap_or(h.lists.len());
+            h.lists.insert(mid_at, Some(set.mid));
+            h.firsts.iter_mut().filter(|first| **first > mid_at).for_each(|first| *first += 1);
+            h.lists.insert(0, Some(set.front));
+            h.lists.push(Some(set.behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
@@ -5994,11 +6033,17 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        // PC-native memory: this submission's number, for one-sided copies in
+        // card memory made since the one before it ([`bar_must_settle`]).
+        let prepared = crate::ownership::submission_prepared();
+        let bar_why = if late {
+            bar_must_settle(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)), prepared)
+        } else {
+            None
+        };
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
-        {
+        } else if let Some(why) = bar_why.or_else(|| if own.is_none() { late_blocked(runs) } else { None }) {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -7423,6 +7468,8 @@ impl HostList {
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+        // PC-native memory, step 2b: the title's copies mark what they write.
+        crate::shadow::title_copied(dst as usize, len, false);
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -9274,6 +9321,58 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The swap chain's buffers: one more with Lightweight Optical Flow frame
+/// generation (`crate::ofg`), which presents more than once a frame.
+fn buffers() -> u32 {
+    if crate::ofg::multiplier() >= 2 { BUFFERS + 1 } else { BUFFERS }
+}
+
+type OfgLayout = (DXGI_FORMAT, Option<(DXGI_FORMAT, (u32, u32))>);
+
+/// One private presenter submission. It never enters the title's relay,
+/// runs heap synchronization, or performs guest copy-backs.
+struct OfgFlight {
+    copy: HostList,
+    fence: ID3D12Fence,
+    serial: u64,
+    sent: Option<std::time::Instant>,
+    composer: Option<crate::compose::Composer>,
+}
+
+impl OfgFlight {
+    fn new(host: &Host) -> windows::core::Result<Self> {
+        let copy = host.new_list()?;
+        copy.close();
+        // SAFETY: a private completion fence on the same D3D12 device.
+        let fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        Ok(Self { copy, fence, serial: 0, sent: None, composer: None })
+    }
+
+    fn ready(&mut self) -> bool {
+        // SAFETY: a private, live fence. MAX indicates that the device was removed.
+        match unsafe { self.fence.GetCompletedValue() } {
+            u64::MAX => fail(format_args!("device removed while checking an optical-flow flight")),
+            finished if finished < self.serial => false,
+            _ => {
+                if let Some(sent) = self.sent.take() {
+                    crate::ofg::observe(crate::ofg::FENCE_AGE, sent.elapsed());
+                }
+                true
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        if !self.ready() {
+            // SAFETY: a null event waits for exactly this flight, only while
+            // replacing or destroying resources. No wait in steady state.
+            if let Err(e) = unsafe { self.fence.SetEventOnCompletion(self.serial, HANDLE::default()) } {
+                fail(format_args!("waiting for optical-flow resource teardown: {e}"));
+            }
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9287,6 +9386,12 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    /// Lightweight Optical Flow frame generation (`crate::ofg`), once made.
+    ofg: Option<crate::ofg::Ofg>,
+    ofg_flight: Option<OfgFlight>,
+    ofg_latency: Option<std::os::windows::io::OwnedHandle>,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    ofg_refused: Option<OfgLayout>,
     panel: panel::Panel,
     menu: menu::Menu,
 }
@@ -9361,8 +9466,8 @@ impl Meter {
         };
         self.shown_from = presents;
         let native = std::mem::take(&mut self.native_presented);
-        METER_NATIVE_SHOWN_TENTHS.store((f64::from(native) * 10.0 / elapsed.as_secs_f64()).round() as u32, Ordering::Relaxed);
         let shown = if native != 0 { Some(f64::from(native) / elapsed.as_secs_f64()) } else { shown };
+        METER_NATIVE_SHOWN_TENTHS.store((shown.unwrap_or_default() * 10.0).round() as u32, Ordering::Relaxed);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -9391,6 +9496,8 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::shadow::exact_line(frames);
+        crate::ownership::line(frames);
+        crate::ofg::line(frames);
         crate::descriptor::sync_line(frames);
         crate::streamline::line(frames);
         late_line(frames);
@@ -9748,7 +9855,11 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        let arrival = std::time::Instant::now();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::ofg::multiplier() >= 2 {
+            crate::ofg::observe(crate::ofg::LOCK, arrival.elapsed());
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -9760,6 +9871,12 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // A new real frame supersedes every pending pacing job. Never drain
+        // the old pair on the game thread, even if its real frame was late.
+        let stale = crate::ofg::multiplier() >= 2 && crate::ofg::discard_jobs();
+        if stale {
+            crate::ofg::drop_reason(crate::ofg::STALE);
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -9771,19 +9888,25 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(flight) = p.ofg_flight.as_mut() {
+                flight.drain();
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers(), width, height, format, p.swap_flags)
             };
             match resized {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
                     }
+                    p.ofg = None;
+                    p.ofg_flight = None;
+                    p.ofg_refused = None;
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
@@ -9811,6 +9934,20 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        #[cfg(feature = "diagnostics")]
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        #[cfg(not(feature = "diagnostics"))]
+        let read_now = false;
+        if !read_now && !stale {
+            // SAFETY: our swap chain and lists, live source textures in their states.
+            if unsafe { self.present_ofg(p, texture, state, planes, &desc, (width, height), format, arrival) } {
+                return Some(false);
+            }
+        }
+        if let Some(ofg) = &mut p.ofg {
+            ofg.reset_history();
+        }
+        crate::ofg::Ofg::report_inactive();
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -10003,7 +10140,11 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            let plain = (crate::ofg::multiplier() >= 2).then(std::time::Instant::now);
             let _ = p.swap_chain.Present(u32::from(menu::vsync().load(std::sync::atomic::Ordering::Relaxed)), DXGI_PRESENT(0));
+            if let Some(plain) = plain {
+                crate::ofg::observe(crate::ofg::PLAIN_PRESENT, plain.elapsed());
+            }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -10022,12 +10163,382 @@ impl Host {
         }
     }
 
+    /// Acquire submission order without waiting for the compatibility
+    /// layer's lock or for work published to its sender. The caller keeps
+    /// this guard through the optional queue submission.
+    fn try_ofg_queue(&self) -> Option<std::sync::MutexGuard<'_, u64>> {
+        let submitted = self.submitted.try_lock().ok()?;
+        let sends = SENDS.try_lock().ok()?;
+        (sends.1 == sends.2).then_some(submitted)
+    }
+
+    fn ofg_capacity(latency: Option<&std::os::windows::io::OwnedHandle>) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        let available = latency.is_some_and(|handle| {
+            // SAFETY: live DXGI capacity handle. Zero timeout never waits.
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+        });
+        if !available {
+            crate::ofg::drop_reason(crate::ofg::BUFFER_BUSY);
+        }
+        available
+    }
+
+    fn submit_ofg(&self, flight: &mut OfgFlight, ofg: &mut crate::ofg::Ofg) {
+        let began = std::time::Instant::now();
+        let finished = flight.serial;
+        flight.serial += 1;
+        let cmd = flight.copy.list.cast::<ID3D12CommandList>().expect("graphics command list");
+        // SAFETY: closed list, submission guard held; no title-memory effects.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            if let Err(e) = self.queue.Signal(&flight.fence, flight.serial) {
+                fail(format_args!("optical-flow queue signal failed: {e}"));
+            }
+        }
+        flight.sent = Some(began);
+        ofg.submitted(flight.serial, finished);
+        crate::ofg::observe(crate::ofg::SUBMIT, began.elapsed());
+    }
+
+    /// Lightweight Optical Flow frame generation's part of a title's present
+    /// (`crate::ofg`): the real frame goes into history, and with one before
+    /// it the frame between at `1/n` is shown now and the pacer is given the
+    /// rest. `false` if it does not take this present (off, DLSS Frame
+    /// Generation on, a format it cannot use): shown as before.
+    ///
+    /// # Safety
+    /// Under the presenter's lock; `texture` (and the interface plane) live,
+    /// in the states given.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn present_ofg(
+        &self,
+        p: &mut Presenter,
+        texture: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+        planes: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT, DXGI_FORMAT)>,
+        desc: &D3D12_RESOURCE_DESC,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        arrival: std::time::Instant,
+    ) -> bool {
+        let n = crate::ofg::multiplier();
+        if n < 2 || !crate::ofg::copyable(desc) {
+            return false;
+        }
+        if crate::streamline::framegen_live() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("Optical flow disabled because DLSS Frame Generation owns the swap chain"));
+            return false;
+        }
+        if p.ofg_latency.is_none() || !crate::ofg::start_pacer() {
+            return false;
+        }
+        let base_fmt = match planes {
+            Some((_, _, base, _)) => base,
+            None => match crate::compose::view(desc) {
+                Some(f) => f,
+                None => return false,
+            },
+        };
+        let interface = match planes {
+            // SAFETY: a live resource.
+            Some((over, _, _, over_fmt)) => {
+                let d = unsafe { over.GetDesc() };
+                if !crate::ofg::copyable(&d) {
+                    return false;
+                }
+                Some((over_fmt, (d.Width as u32, d.Height)))
+            }
+            None => None,
+        };
+        if planes.is_some() && p.composer.is_none() {
+            return false;
+        }
+        let layout = (base_fmt, interface);
+        if p.ofg_refused == Some(layout) {
+            return false;
+        }
+        if !p.ofg.as_ref().is_some_and(|o| o.matches((width, height), base_fmt, interface)) {
+            if p.ofg.is_some() {
+                if let Some(flight) = p.ofg_flight.as_mut() {
+                    if !flight.ready() {
+                        crate::ofg::drop_reason(crate::ofg::FENCE_BUSY);
+                        return false;
+                    }
+                }
+
+                p.ofg = None;
+            }
+            match crate::ofg::Ofg::new(self, (width, height), base_fmt, interface) {
+                Ok(o) => p.ofg = Some(o),
+                Err(e) => {
+                    p.ofg_refused = Some(layout);
+                    tracing::warn!(error = %e, "Optical flow unavailable for this display layout; using the plain presenter");
+                    return false;
+                }
+            }
+        }
+        if p.ofg_flight.is_none() {
+            match OfgFlight::new(self) {
+                Ok(flight) => p.ofg_flight = Some(flight),
+                Err(error) => {
+                    p.ofg_refused = Some(layout);
+                    tracing::warn!(%error, "Optical flow submission slot could not be created");
+                    return false;
+                }
+            }
+        }
+        let Presenter { swap_chain, ofg, ofg_flight, ofg_latency, panel, menu, .. } = p;
+        let ofg = ofg.as_mut().expect("initialized optical flow");
+        let flight = ofg_flight.as_mut().expect("initialized optical flow slot");
+        if !flight.ready() {
+            crate::ofg::drop_reason(crate::ofg::FENCE_BUSY);
+            return false;
+        }
+        let Ok(back) = (unsafe { swap_chain.GetBuffer::<ID3D12Resource>(swap_chain.GetCurrentBackBufferIndex()) }) else {
+            crate::ofg::drop_reason(crate::ofg::BUFFER_BUSY);
+            return false;
+        };
+        if planes.is_some() {
+            let made = (|| -> windows::core::Result<()> {
+                if flight.composer.is_none() {
+                    flight.composer = Some(crate::compose::Composer::new(self, format)?);
+                }
+                flight.composer.as_mut().unwrap().reserve(self, 0)
+            })();
+            if let Err(error) = made {
+                p.ofg_refused = Some(layout);
+                tracing::warn!(%error, "Optical flow compositor setup failed; using the plain presenter");
+                return false;
+            }
+        }
+        let Some(submitted) = self.try_ofg_queue() else {
+            crate::ofg::drop_reason(crate::ofg::QUEUE_BUSY);
+            return false;
+        };
+        if !Self::ofg_capacity(ofg_latency.as_ref()) {
+            return false;
+        }
+        let recording = std::time::Instant::now();
+        let copy = &flight.copy;
+        copy.reset();
+        copy.keep(texture);
+        let list = &copy.list;
+        let stamp = ofg.begin_pass(list);
+        let over = planes.map(|(over, over_state, ..)| (over, over_state));
+        // SAFETY (the block): the caller's states; our resources.
+        unsafe {
+            let mut pre = Vec::with_capacity(2);
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
+            if let Some((over, over_state)) = over {
+                copy.keep(over);
+                if over_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                }
+            }
+            if !pre.is_empty() {
+                list.ResourceBarrier(&pre);
+            }
+        }
+        let flowed = ofg.ingest(list, texture, over.map(|o| o.0), arrival);
+        // SAFETY: back to the caller's states.
+        unsafe {
+            let mut post = Vec::with_capacity(2);
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+            }
+            if let Some((over, over_state)) = over
+                && over_state != D3D12_RESOURCE_STATE_COPY_SOURCE
+            {
+                post.push(transition(over, D3D12_RESOURCE_STATE_COPY_SOURCE, over_state));
+            }
+            if !post.is_empty() {
+                list.ResourceBarrier(&post);
+            }
+        }
+        if flowed {
+            ofg.warp(list, 1.0 / n as f32);
+            // SAFETY: `out` readable, `back` in PRESENT.
+            unsafe { self.ofg_shown(&mut flight.composer, 0, list, &ofg.out, ofg.format, ofg.interface(), &back, (width, height)) };
+            ofg.out_done(list);
+        } else {
+            // SAFETY: the newest frame readable, `back` in PRESENT.
+            unsafe { self.ofg_shown(&mut flight.composer, 0, list, ofg.newest(), ofg.format, ofg.interface(), &back, (width, height)) };
+        }
+        panel.draw(self, copy, &back, (width, height), format);
+        menu.draw(self, copy, &back, (width, height), format);
+        // SAFETY: `back` in COPY_DEST after `ofg_shown`.
+        unsafe { list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]) };
+        ofg.end_pass(list, stamp);
+        copy.close();
+        crate::ofg::observe(crate::ofg::RECORD, recording.elapsed());
+        self.submit_ofg(flight, ofg);
+        drop(submitted);
+        drop(back);
+        let interval_ms = ofg.interval_ms();
+        let at = std::time::Instant::now();
+        if !self.flip_ofg(p) {
+            return false;
+        }
+        if flowed {
+            crate::ofg::Ofg::report_generated();
+            crate::ofg::schedule(at, n, interval_ms);
+        } else {
+            crate::ofg::Ofg::report_inactive();
+        }
+        p.panel.frame(p.meter.line_due());
+        p.menu.frame(p.hwnd.0 as usize);
+        // SAFETY: a live swap chain.
+        let presents = if p.meter.line_due() || p.meter.shown_from.is_none() {
+            unsafe { p.swap_chain.GetLastPresentCount() }.ok()
+        } else {
+            None
+        };
+        p.meter.frame(p.hwnd, presents);
+        true
+    }
+
+    /// Records `base` (in [`crate::ofg::READ`]) shown in `back` (in PRESENT),
+    /// composed with the interface snapshot if there is one; leaves `back` in
+    /// COPY_DEST for the panel.
+    ///
+    /// # Safety
+    /// An open list; live resources in the states said.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn ofg_shown(
+        &self,
+        composer: &mut Option<crate::compose::Composer>,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        base: &ID3D12Resource,
+        base_fmt: DXGI_FORMAT,
+        interface: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        back: &ID3D12Resource,
+        size: (u32, u32),
+    ) {
+        // SAFETY (the block): the caller's.
+        unsafe {
+            if let (Some((over, over_fmt)), Some(composer)) = (interface, composer.as_mut()) {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                // This descriptor slot was allocated before recording the list.
+                composer.record(self, slot, list, [(base, base_fmt), (over, over_fmt)], back, size)
+                    .expect("reserved OFG composition slot");
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                return;
+            }
+            list.ResourceBarrier(&[
+                transition(base, crate::ofg::READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(back, base);
+            list.ResourceBarrier(&[transition(base, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::ofg::READ)]);
+        }
+    }
+
+    /// The pacer owns optional work only. A missed deadline, busy renderer,
+    /// unavailable back buffer, or unavailable list always drops work.
+    pub(crate) fn present_ofg_due(&self) {
+        let Some(job) = crate::ofg::take_due() else { return };
+        let Ok(mut presenter) = self.presenter.try_lock() else {
+            crate::ofg::drop_reason(crate::ofg::CONTENDED);
+            return;
+        };
+        let Some(p) = presenter.as_mut() else { return };
+        // A new real frame may have replaced history since the job was taken.
+        if crate::ofg::generation() != job.generation || std::time::Instant::now() > job.expires {
+            crate::ofg::drop_reason(crate::ofg::STALE);
+            return;
+        }
+        // SAFETY: under the presenter lock with a current job.
+        unsafe { self.present_ofg_job(p, job) };
+    }
+
+    unsafe fn present_ofg_job(&self, p: &mut Presenter, job: crate::ofg::Job) {
+        let Presenter { swap_chain, ofg, ofg_flight, ofg_latency, panel, menu, width, height, format, .. } = p;
+        let (Some(ofg), Some(flight)) = (ofg.as_mut(), ofg_flight.as_mut()) else { return };
+        if !flight.ready() {
+            crate::ofg::drop_reason(crate::ofg::FENCE_BUSY);
+            return;
+        }
+        let Some(submitted) = self.try_ofg_queue() else {
+            crate::ofg::drop_reason(crate::ofg::QUEUE_BUSY);
+            return;
+        };
+        // SAFETY: live swap chain under the presenter lock.
+        let Ok(back) = (unsafe { swap_chain.GetBuffer::<ID3D12Resource>(swap_chain.GetCurrentBackBufferIndex()) }) else {
+            crate::ofg::drop_reason(crate::ofg::BUFFER_BUSY);
+            return;
+        };
+        if !Self::ofg_capacity(ofg_latency.as_ref()) {
+            return;
+        }
+        let recording = std::time::Instant::now();
+        let size = (*width, *height);
+        let copy = &flight.copy;
+        copy.reset();
+        let list = &copy.list;
+        let stamp = ofg.begin_pass(list);
+        if !job.last {
+            ofg.warp(list, job.t);
+            // SAFETY: `out` readable and `back` in PRESENT.
+            unsafe { self.ofg_shown(&mut flight.composer, 0, list, &ofg.out, ofg.format, ofg.interface(), &back, size) };
+            ofg.out_done(list);
+        } else {
+            // SAFETY: newest frame readable and `back` in PRESENT.
+            unsafe { self.ofg_shown(&mut flight.composer, 0, list, ofg.newest(), ofg.format, ofg.interface(), &back, size) };
+            ofg.flow_done(list);
+        }
+        panel.draw(self, copy, &back, size, *format);
+        menu.draw(self, copy, &back, size, *format);
+        // SAFETY: `back` is in COPY_DEST after composition.
+        unsafe { list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]) };
+        ofg.end_pass(list, stamp);
+        copy.close();
+        crate::ofg::observe(crate::ofg::RECORD, recording.elapsed());
+        self.submit_ofg(flight, ofg);
+        drop(submitted);
+        drop(back);
+        if self.flip_ofg(p) {
+            if job.last {
+                crate::ofg::real_presented();
+            } else {
+                crate::ofg::Ofg::report_generated();
+            }
+        }
+    }
+
+    fn flip_ofg(&self, p: &mut Presenter) -> bool {
+        let began = std::time::Instant::now();
+        // SAFETY: serialized with every other swap-chain operation. The OS
+        // may decline the frame, but may not wait for a free present slot.
+        let result = unsafe { p.swap_chain.Present(u32::from(menu::vsync().load(Ordering::Relaxed)), DXGI_PRESENT_DO_NOT_WAIT) };
+        crate::ofg::observe(crate::ofg::PRESENT, began.elapsed());
+        match result {
+            DXGI_ERROR_WAS_STILL_DRAWING => crate::ofg::drop_reason(crate::ofg::BUFFER_BUSY),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET => {
+                crate::ofg::discard_jobs();
+                fail(format_args!("D3D12 device lost during optical flow presentation ({result:?})"));
+            }
+            other if other.is_err() => tracing::warn!(?result, "Optical flow present failed"),
+            _ => {}
+        }
+        result == windows::Win32::Foundation::S_OK
+    }
+
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (the Streamline check: before Streamline is shut down;
     /// nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        crate::ofg::discard_jobs();
+        if let Some(flight) = presenter.as_mut().and_then(|p| p.ofg_flight.as_mut()) {
+            flight.drain();
+        }
         settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *presenter = None;
     }
 
     fn presenter(
@@ -10054,7 +10565,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -10065,6 +10576,8 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let mut swap_flags = DXGI_SWAP_CHAIN_FLAG(0);
+            let mut ofg_latency = None;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
@@ -10080,9 +10593,33 @@ impl Host {
                     crate::streamline::swap_chain_made(false, Some(&e));
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
                 }
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
+                None => {
+                    let mut native = None;
+                    if crate::ofg::multiplier() >= 2 {
+                        let flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                        let waitable_desc = DXGI_SWAP_CHAIN_DESC1 { Flags: flag.0 as u32, ..desc };
+                        if let Ok(chain) = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &waitable_desc, None, None)
+                            .and_then(|chain| chain.cast::<IDXGISwapChain3>())
+                        {
+                            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+                            swap_flags = flag;
+                            let _ = chain.SetMaximumFrameLatency(2);
+                            let handle = chain.GetFrameLatencyWaitableObject();
+                            if !handle.is_invalid() {
+                                ofg_latency = Some(OwnedHandle::from_raw_handle(handle.0));
+                            }
+                            native = Some(chain);
+                        }
+                        if ofg_latency.is_none() {
+                            tracing::warn!("DXGI optical-flow back-buffer admission unavailable; using normal presents");
+                        }
+                    }
+                    let chain = match native {
+                        Some(chain) => chain,
+                        None => factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    };
+                    crate::streamline::present_hooked(chain)
+                }
             };
             let copy = self.new_list()?;
             copy.close();
@@ -10098,6 +10635,11 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                ofg: None,
+                ofg_flight: None,
+                ofg_latency,
+                swap_flags,
+                ofg_refused: None,
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
             })

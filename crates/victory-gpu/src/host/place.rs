@@ -206,9 +206,13 @@ impl HostList {
             return false;
         };
         let own = shaders_own(src, len);
+        // A step-2b copy (one side, in card memory the CPU writes) is copied
+        // into here whatever the length: done on the CPU instead, it would
+        // wait for every flight in the air (`host.rs` `late_blocked`).
+        let bar = to.bar_title();
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None if len <= MOST || bar => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
@@ -248,6 +252,7 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        crate::shadow::title_copied(dst, len, true);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,

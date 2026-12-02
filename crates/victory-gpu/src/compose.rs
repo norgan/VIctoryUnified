@@ -113,18 +113,7 @@ impl Composer {
         }
     }
 
-    /// Each presenter command-list slot owns its own pair of SRVs. The swap
-    /// chain may have several outstanding presents; the slot is selected by
-    /// the completion fence, and its descriptors are only overwritten on reuse.
-    pub(crate) fn record(
-        &mut self,
-        host: &Host,
-        slot: usize,
-        list: &ID3D12GraphicsCommandList,
-        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
-        back: &ID3D12Resource,
-        (width, height): (u32, u32),
-    ) -> windows::core::Result<()> {
+    pub(crate) fn reserve(&mut self, host: &Host, slot: usize) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -137,6 +126,22 @@ impl Composer {
             };
             self.views.push(heap);
         }
+        Ok(())
+    }
+
+    /// Each presenter command-list slot owns its own pair of SRVs. The swap
+    /// chain may have several outstanding presents; the slot is selected by
+    /// the completion fence, and its descriptors are only overwritten on reuse.
+    pub(crate) fn record(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+    ) -> windows::core::Result<()> {
+        self.reserve(host, slot)?;
         let views = &self.views[slot];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.

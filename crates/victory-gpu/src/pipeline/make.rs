@@ -79,9 +79,85 @@ fn measure_leave_out() -> &'static [String] {
     })
 }
 
+/// An effect the launcher can leave out for speed (`VICTORY_SKIP_<GROUP>=1`): its
+/// switch, what it is, whether only drawing stages are matched (compute passes
+/// that keep the effect's data are left running), and pieces of the names of
+/// its shaders (`super::container_name`; the game's shader names, e.g.
+/// `MS_VS_CascadeShadows_draw`). A pipeline with a matching shader is not made,
+/// and its draws and dispatches are dropped before any of their translation,
+/// descriptor or memory work (`crate::draw`, `host_pipeline`). Names from the
+/// game's `shaders.rpf` (3,534 distinct, build 1794606036).
+pub(crate) struct Skippable {
+    pub switch: &'static str,
+    pub what: &'static str,
+    pub draws_only: bool,
+    pub names: &'static [&'static str],
+}
+
+pub(crate) const SKIPPABLE: &[Skippable] = &[
+    // The sun's cascades and local lights draw the scene again into shadow maps;
+    // the screen passes that read them (`PS_ShadowRender_*`) stay, so the maps
+    // read as empty: no shadows.
+    Skippable { switch: "VICTORY_SKIP_SHADOWS", what: "shadow casters (sun cascades, cables, impostors)", draws_only: true,
+        names: &["CascadeShadows_", "ImposterShadow", "CableShadow", "Cable_LocalShadow"] },
+    Skippable { switch: "VICTORY_SKIP_VEGETATION", what: "foliage, bush and tree draws", draws_only: true,
+        names: &["PropFoliage", "TreeEntityMask"] },
+    // Super-LOD and impostors: what the world shows past the detailed objects.
+    Skippable { switch: "VICTORY_SKIP_DISTANT", what: "distant super-LOD, impostor and LOD-light draws", draws_only: true,
+        names: &["OctaSLOD", "PS_Imposter", "ImposterViewVec", "DistantQuadLodLights"] },
+    Skippable { switch: "VICTORY_SKIP_REFLECTIONS", what: "planar reflection draws (mirrors, water)", draws_only: true,
+        names: &["MirrorReflection"] },
+    // Producer, resolve and composite together: no pass reads a volume none wrote.
+    Skippable { switch: "VICTORY_SKIP_VOLUMETRICS", what: "volumetric light and fog volumes", draws_only: false,
+        names: &["TransmissionVolumetrics", "ResolveVolumetrics", "FogComposite", "FogVolumeProxy", "FogVolumeMixer"] },
+    Skippable { switch: "VICTORY_SKIP_PARTICLES", what: "GPU particles and weather particles", draws_only: false,
+        names: &["UpdateParticles", "GenerateParticles", "Weather_Particle"] },
+    Skippable { switch: "VICTORY_SKIP_DECALS", what: "decal draws", draws_only: true,
+        names: &["Decal"] },
+];
+
+/// Pipelines left out by a [`SKIPPABLE`] switch since the start.
+pub(crate) static SKIPPED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+
+/// The group of [`SKIPPABLE`] whose switch `on` says is on and that one of these
+/// shaders (stage, name) belongs to.
+pub(crate) fn skipped_group(shaders: &[(&str, &str)], on: impl Fn(&str) -> bool) -> Option<&'static Skippable> {
+    SKIPPABLE.iter().find(|g| {
+        on(g.switch)
+            && shaders.iter().any(|(stage, name)| {
+                (!g.draws_only || *stage != "compute") && g.names.iter().any(|piece| name.contains(piece))
+            })
+    })
+}
+
+/// Whether the switch `name` is on (`1`), read once each.
+fn skip_on(name: &str) -> bool {
+    static ON: OnceLock<Vec<&'static str>> = OnceLock::new();
+    ON.get_or_init(|| {
+        let on: Vec<&'static str> = SKIPPABLE
+            .iter()
+            .filter(|g| std::env::var(g.switch).is_ok_and(|v| v.trim() == "1"))
+            .map(|g| g.switch)
+            .collect();
+        for g in SKIPPABLE.iter().filter(|g| on.contains(&g.switch)) {
+            tracing::warn!(switch = g.switch, "left out for speed: {}", g.what);
+        }
+        on
+    })
+    .contains(&name)
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !measure_leave_out().is_empty() && shaders.iter().any(|s| measure_leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_MEASURE_LEAVE_OUT (measuring only), left out");
+    }
+    let names: Vec<(&str, &str)> = shaders
+        .iter()
+        .filter_map(|s| super::container_name(&s.container).map(|n| (s.stage, n)))
+        .collect();
+    if let Some(group) = skipped_group(&names, skip_on) {
+        SKIPPED_PIPELINES.fetch_add(1, Ordering::Relaxed);
+        return Some(group.switch);
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -620,6 +696,33 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real names of this build's shaders: each group takes its own, and leaves
+    /// the passes that read or keep the effect's data.
+    #[test]
+    fn effect_groups_take_their_shaders_by_name() {
+        let all = |_: &str| true;
+        let group = |stage, name| skipped_group(&[(stage, name)], all).map(|g| g.switch);
+        assert_eq!(group("mesh", "MS_VS_CascadeShadows_draw_1a2b3c4d"), Some("VICTORY_SKIP_SHADOWS"));
+        assert_eq!(group("pixel", "PS_CascadeShadows_texture_alpha"), Some("VICTORY_SKIP_SHADOWS"));
+        // The screen pass that reads the shadow maps stays (the maps read as empty).
+        assert_eq!(group("pixel", "PS_ShadowRender_CSM_ST_SOFT16"), None);
+        assert_eq!(group("pixel", "PS_PropFoliageDeferred_ColorPass"), Some("VICTORY_SKIP_VEGETATION"));
+        assert_eq!(group("mesh", "MS_VS_OctaSLODWind"), Some("VICTORY_SKIP_DISTANT"));
+        assert_eq!(group("pixel", "PS_ImposterDeferredLodNC"), Some("VICTORY_SKIP_DISTANT"));
+        assert_eq!(group("pixel", "PS_MirrorReflectionDeferredTextured"), Some("VICTORY_SKIP_REFLECTIONS"));
+        assert_eq!(group("compute", "CS_TransmissionVolumetrics_Tiled_ff333313_Wrapped"), Some("VICTORY_SKIP_VOLUMETRICS"));
+        assert_eq!(group("pixel", "PS_FogCompositeTemporal"), Some("VICTORY_SKIP_VOLUMETRICS"));
+        assert_eq!(group("compute", "CS_UpdateParticles"), Some("VICTORY_SKIP_PARTICLES"));
+        assert_eq!(group("pixel", "PS_MirrorReflectionDeferredDecalTextured"), Some("VICTORY_SKIP_REFLECTIONS"));
+        assert_eq!(group("pixel", "PS_DeferredDecalTextured"), Some("VICTORY_SKIP_DECALS"));
+        // Draw-only groups leave the compute passes that keep the effect's data.
+        assert_eq!(group("compute", "CS_UpdateDecals"), None);
+        assert_eq!(group("compute", "CS_Grass_BatchCull"), None);
+        // Everything else, and every group whose switch is off, is made as before.
+        assert_eq!(group("pixel", "PS_ApplyFog"), None);
+        assert!(skipped_group(&[("mesh", "MS_VS_CascadeShadows_draw")], |s| s == "VICTORY_SKIP_DECALS").is_none());
+    }
 
     #[test]
     fn a_panicking_pipeline_is_refused_and_the_worker_continues() {

@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
+const LINES: u32 = 12;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -192,7 +192,10 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let fps = 1e3 / ms.max(0.001);
     vec![
         format!("REAL {fps:.1} FPS  {ms:.1} MS  MAX {worst:.0}"),
-        generated(f64::from(super::METER_NATIVE_SHOWN_TENTHS.load(Ordering::Relaxed)) / 10.0, crate::streamline::shown_per_frame()),
+        generated(
+            f64::from(super::METER_NATIVE_SHOWN_TENTHS.load(Ordering::Relaxed)) / 10.0,
+            crate::streamline::shown_per_frame().max(crate::ofg::shown_per_frame()),
+        ),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY EST {:.1}  IDLE {:.1}", ms - idle, c[2] / 1e3),
@@ -205,6 +208,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
+        crate::ofg::panel_line().unwrap_or_default(),
+        crate::ofg::panel_drops().unwrap_or_default(),
     ]
 }
 

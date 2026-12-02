@@ -110,6 +110,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 fn load() -> Option<Bindings> {
+    // `VICTORY_MNK=0`: mouse and keyboard off (the launcher's Options page).
+    if std::env::var("VICTORY_MNK").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
     let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
     match std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
@@ -265,9 +269,17 @@ pub(super) fn sample() -> Option<PadState> {
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if elapsed >= Duration::from_millis(8) {
-        let capture = victory_gpu::mouse_capture_enabled();
-        let delta = m.displacement(capture, cursor_sample(hwnd, capture));
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        // Mouse capture off (F1): the mouse does not steer the camera; the pointer
+        // is the player's, over the game window too. Keys still reach the game.
+        if victory_gpu::mouse_capture_enabled() {
+            let delta = m.displacement(true, cursor_sample(hwnd, true));
+            m.update_look(delta, now, elapsed, b.sensitivity);
+        } else {
+            m.reference = None;
+            m.velocity = [0.0, 0.0];
+            m.stick = [0.0, 0.0];
+            m.last_motion = None;
+        }
         m.last = Some(now);
     }
     let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;

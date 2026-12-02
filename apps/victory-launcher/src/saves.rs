@@ -105,6 +105,41 @@ fn extract_zip(source: &Path) -> io::Result<TempDir> {
     Ok(scratch)
 }
 
+/// Writes every save under `root` (the profile, its slots) to the zip `destination`,
+/// under `saves/`, as [`import`] takes it back. The number of files.
+pub fn export(root: &Path, destination: &Path) -> io::Result<usize> {
+    use std::io::Write;
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    fn add(zip: &mut ZipWriter<File>, dir: &Path, name: &str, files: &mut usize) -> io::Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let metadata = fs::symlink_metadata(item.path())?;
+            if is_link(&metadata) {
+                continue;
+            }
+            let entry = format!("{name}/{}", item.file_name().to_string_lossy());
+            if metadata.is_dir() {
+                add(zip, &item.path(), &entry, files)?;
+            } else if metadata.is_file() {
+                let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                zip.start_file(entry, options).map_err(io::Error::other)?;
+                zip.write_all(&fs::read(item.path())?)?;
+                *files += 1;
+            }
+        }
+        Ok(())
+    }
+    let saves = root.join(SAVE_ROOT);
+    if !saves.is_dir() {
+        return Err(io::Error::other("There are no saves to export yet."));
+    }
+    let mut zip = ZipWriter::new(File::create(destination)?);
+    let mut files = 0;
+    add(&mut zip, &saves, "saves", &mut files)?;
+    zip.finish().map_err(io::Error::other)?;
+    Ok(files)
+}
+
 pub fn import(root: &Path, source: &Path) -> io::Result<Imported> {
     let metadata = fs::symlink_metadata(source)?;
     if is_link(&metadata) {
@@ -231,6 +266,23 @@ mod tests {
     fn put(path: &Path, bytes: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn an_exported_save_imports_back() {
+        let first = tempdir().unwrap();
+        let slot = first.path().join(SAVE_ROOT).join(PROFILE).join("SARC0001~ff/data");
+        put(&slot, b"story");
+        let zip = first.path().join("export.zip");
+        assert_eq!(export(first.path(), &zip).unwrap(), 1);
+        let second = tempdir().unwrap();
+        let result = import(second.path(), &zip).unwrap();
+        assert_eq!(result.slots, ["SARC0001~ff"]);
+        assert_eq!(
+            fs::read(second.path().join(SAVE_ROOT).join(PROFILE).join("SARC0001~ff/data")).unwrap(),
+            b"story"
+        );
+        assert!(export(second.path().join("none").as_path(), &zip).is_err());
     }
 
     #[test]

@@ -609,6 +609,18 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    if host::split_on() {
+        let ms = |i: usize| host::MIRROR_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames;
+        let [note, make, null, put, keep] = [0, 1, 2, 3, 4].map(ms);
+        let made = host::MIRROR_SPLIT[5].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "descriptor making, summed over threads, per frame (VICTORY_DESC_SPLIT=1; draws' and the heap rounds' alike): \
+             {note:.2} ms noting stale views, {make:.2} ms making {made:.0} views and their twins, {null:.2} ms nulls \
+             (VICTORY_NULL_COPY={}), {put:.2} ms putting them where the card sees them, {keep:.2} ms keeping and retiring \
+             host objects",
+            u8::from(host::null_copy_on())
+        );
+    }
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(

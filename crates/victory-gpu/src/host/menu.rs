@@ -234,6 +234,14 @@ fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
 
+/// Whether the F1 settings menu is there: no longer. The launcher's Game Options
+/// page has every setting it had (VIctoryUnified 4.0.0); F1 does nothing and the box
+/// is never drawn. What lives beside it here stays: the FPS line, VSync, the
+/// first-start warm-up.
+fn menu_enabled() -> bool {
+    false
+}
+
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
 /// however the game was started (a script, another launcher), the one `victory play` reads at
 /// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
@@ -530,7 +538,7 @@ impl Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         let _ = keys();
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
-        if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
+        if menu_enabled() && std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| {
@@ -945,6 +953,14 @@ impl Menu {
 
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self, window: usize) {
+        // `VICTORY_SETTINGS_MENU=0`: the launcher's Options page has the settings; F1 does nothing.
+        if !menu_enabled() {
+            MENU_WINDOW.store(window, Ordering::Relaxed);
+            crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+            keys().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.warmup();
+            return;
+        }
         if MENU_WINDOW.swap(window, Ordering::Relaxed) != window && Self::open() {
             Self::refresh_mouse_capture();
         }

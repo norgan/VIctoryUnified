@@ -83,6 +83,8 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Who wrote it so far (`VICTORY_PC_MEMORY=1`, `crate::ownership`).
+    owner: crate::ownership::Owner,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -522,6 +524,66 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// A title buffer copy (recorded in a list) writes `[at, at + len)` of title
+/// memory: marked for step 2b, and counted if a step-2b copy holds it
+/// ([`crate::ownership::bar_first`]), as done on the card in order
+/// (`placed`) or on the CPU (the submission then settles first,
+/// `host.rs` `late_blocked`).
+pub(crate) fn title_copied(at: usize, len: usize, placed: bool) {
+    if crate::ownership::title_copied(at, len) && bar_title_at(at, len) {
+        crate::ownership::bar_copied_into(len as u64, placed);
+    }
+}
+
+/// Whether a step-2b copy holds `[at, at + len)`.
+pub(crate) fn bar_title_at(at: usize, len: usize) -> bool {
+    bar_title_born(at, len).is_some()
+}
+
+/// If a copy of step 2, 2b or 2c holds `[at, at + len)`: how many submissions
+/// were prepared when it was made (`crate::ownership::submission_prepared`).
+pub(crate) fn bar_title_born(at: usize, len: usize) -> Option<u64> {
+    if !crate::ownership::bar_may_hold(at, len) {
+        return None;
+    }
+    peek(at as u64, len as u64).filter(|s| s.bar_title()).map(|s| s.owner.born())
+}
+
+impl Shadow {
+    /// A title buffer's copy with one side, in card memory the CPU writes
+    /// (steps 2 and 2b of `crate::ownership`).
+    pub(crate) fn bar_title(&self) -> bool {
+        self.mapped && !self.window
+    }
+}
+
+/// A buffer of `size` bytes in card memory the CPU maps, for the copy of a
+/// title buffer shaders cannot write ([`crate::ownership::bar_copies`]), while
+/// a fifth of the card's budget stays free and within the step's own most.
+fn bar_copy_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !crate::ownership::bar_copies() {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        crate::ownership::bar_refused(size);
+        return None;
+    }
+    if !crate::ownership::bar_take(size) {
+        return None;
+    }
+    // With unordered access all the same: the views by address
+    // (`crate::memory`) and the card's own steps may take any copy.
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        crate::ownership::bar_gone(size);
+        crate::ownership::bar_refused(size);
     }
     made
 }
@@ -2562,12 +2624,18 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        self.owner.gone(self.len);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
         if self.mapped {
-            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            if window {
+                WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            } else {
+                // A title buffer's ([`bar_copy_for`]).
+                crate::ownership::bar_gone(self.len.next_multiple_of(1 << 16));
+            }
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -3015,6 +3083,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        shadow.owner.unmade(len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -3059,6 +3128,11 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            owner: {
+                let owner = crate::ownership::Owner::default();
+                owner.made(len);
+                owner
+            },
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3097,6 +3171,7 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        self.owner.declared_written(self.len);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -3757,6 +3832,16 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        let copied = self.update_unowned(address, len);
+        self.owner.refreshed(self.len, copied as u64);
+        if self.mapped && !self.window {
+            crate::ownership::bar_refreshed(copied as u64);
+        }
+        copied
+    }
+
+    /// [`Shadow::update`] of a copy (not in place), without the ownership note.
+    fn update_unowned(&self, address: usize, len: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -4583,6 +4668,10 @@ impl Shadow {
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
+            self.owner.landed(self.len, merged);
+            if self.mapped && !self.window {
+                crate::ownership::bar_landed(merged);
+            }
             if merged > 0 {
                 self.note_landing(lo, hi);
             }
@@ -4614,7 +4703,12 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        self.owner.landed(self.len, put);
+        if self.mapped && !self.window {
+            crate::ownership::bar_landed(put);
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -4831,6 +4925,8 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The title made the buffer with unordered access: shaders may write it.
+    unordered: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -4903,13 +4999,15 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+/// A title buffer exists at `start` (`len` bytes); `unordered`: the title made
+/// it with unordered access, so shaders may write it.
+pub(crate) fn register(resource: usize, start: u64, len: u64, unordered: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            unordered,
         },
     );
 }
@@ -5067,11 +5165,58 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        // PC-native memory, step 2b (`crate::ownership::bar_first`): a buffer
+        // shaders cannot write, whose memory no title buffer copy has written,
+        // gets one side in card memory the CPU writes before a card copy is
+        // looked for: no CPU's side, no sends, no steps on the card for it.
+        // Step 2c (`crate::ownership::bar_copied`): one title copies wrote
+        // too (uploads), their copies into it being done on the card in order
+        // (`place.rs`) or after a settle (`host.rs` `late_blocked`).
+        let copied = crate::ownership::title_written(key.0 as usize, len as usize);
+        if !entry.unordered
+            && crate::ownership::bar_first()
+            && (!copied || crate::ownership::bar_copied())
+            && let Some((buffer, data)) = bar_copy_for(size)
+        {
+            crate::ownership::bar_placed(key.0 as usize, len as usize, copied);
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} mapped on the card (before a card copy)", key.0));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        // memory, and one made in the PC's memory is the CPU's side.
+        let on_card = card_for(size);
+        // PC-native memory, step 2 (`crate::ownership::bar_copies`): a buffer
+        // shaders cannot write, which would otherwise have its one side in
+        // the PC's memory (read by the card over the bus at every use), has
+        // it in the card's memory, written by the CPU through the bus. The
+        // refresh is the same (`Shadow::copy`: the CPU only writes it); no
+        // snapshot or landing reads it, since no shader writes it.
+        if on_card.is_none()
+            && !entry.unordered
+            && let Some((buffer, data)) = bar_copy_for(size)
+        {
+            crate::ownership::bar_holds(key.0 as usize, len as usize);
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} mapped on the card", key.0));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
+        let Some((buffer, data)) = host()?.shared_buffer(size) else {
+            if on_card.is_some() {
+                CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            }
+            return None;
+        };
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let (buffer, card) = match on_card {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(

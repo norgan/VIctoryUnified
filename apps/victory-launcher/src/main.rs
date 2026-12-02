@@ -2,10 +2,13 @@
 
 #![windows_subsystem = "windows"]
 
+mod config;
+mod game_options;
 mod launch;
 mod payload;
 mod saves;
 mod settings;
+mod vars;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,7 +16,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui::{self, Color32, RichText};
 
 use launch::Event;
-use settings::{Agility, FrameGen, Preset, Scale, Settings, Upscaler};
+use settings::{FrameGen, Preset, Settings, Upscaler};
 
 const ACCENT: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
 const WARN: Color32 = Color32::from_rgb(0xf0, 0xb4, 0x29);
@@ -22,8 +25,7 @@ const DIM: Color32 = Color32::from_gray(150);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Play,
-    Graphics,
-    Performance,
+    GameOptions,
     Tools,
 }
 
@@ -38,6 +40,7 @@ struct App {
     game_running: bool,
     tool_running: bool,
     smooth_motion_available: bool,
+    options: game_options::State,
 }
 
 impl App {
@@ -61,8 +64,7 @@ impl App {
                 play_now = true;
             } else if arg == "--page" {
                 page = match args.next().as_deref() {
-                    Some("graphics") => Page::Graphics,
-                    Some("performance") => Page::Performance,
+                    Some("options" | "graphics" | "performance") => Page::GameOptions,
                     Some("tools") => Page::Tools,
                     _ => Page::Play,
                 };
@@ -79,6 +81,7 @@ impl App {
             game_running: false,
             tool_running: false,
             smooth_motion_available,
+            options: game_options::State::default(),
         };
         // `--play`: start with the saved settings at once (a desktop shortcut).
         if play_now {
@@ -94,7 +97,7 @@ impl App {
     fn start_game(&mut self) {
         self.log.push(format!(
             "Play: preset {}, {}",
-            self.settings.preset.name(),
+            self.settings.preset().name(),
             summary(&self.settings)
         ));
         launch::play(self.root.clone(), self.settings.clone(), self.send.clone());
@@ -119,7 +122,6 @@ impl App {
         if self.log.len() > 400 {
             self.log.drain(..self.log.len() - 400);
         }
-        self.settings.preset = self.settings.matching_preset();
         if self.settings != self.saved {
             if let Err(e) = self.settings.save(&self.root) {
                 self.log.push(format!("Settings could not be saved: {e}"));
@@ -140,12 +142,11 @@ impl App {
                 .strong()
                 .color(ACCENT),
         );
-        ui.label(RichText::new("launcher").color(DIM));
+        ui.label(RichText::new(concat!("launcher ", env!("CARGO_PKG_VERSION"))).color(DIM));
         ui.add_space(18.0);
         for (page, name) in [
             (Page::Play, "Play"),
-            (Page::Graphics, "Upscaling & frame gen"),
-            (Page::Performance, "Performance"),
+            (Page::GameOptions, "Game Options"),
             (Page::Tools, "Tools"),
         ] {
             let text = RichText::new(name).size(16.0);
@@ -162,7 +163,7 @@ impl App {
         }
         ui.add_space(18.0);
         ui.separator();
-        ui.label(RichText::new(format!("Preset: {}", self.settings.preset.name())).color(DIM));
+        ui.label(RichText::new(format!("Preset: {}", self.settings.preset().name())).color(DIM));
         ui.label(RichText::new(summary(&self.settings)).color(DIM).small());
     }
 
@@ -188,8 +189,21 @@ impl App {
                 self.settings.game_dir = dir.display().to_string();
             }
         });
-        let ok = launch::is_game_dir(&self.settings.game_dir);
-        if self.settings.game_dir.trim().is_empty() {
+        let found = launch::is_game_dir(&self.settings.game_dir);
+        let (incomplete, odd) =
+            if found { launch::game_dir_report(&self.settings.game_dir) } else { (None, Vec::new()) };
+        let ok = found && incomplete.is_none();
+        if let Some(why) = &incomplete {
+            ui.label(RichText::new(why).color(WARN));
+        } else if found && !odd.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Game found, but some files look damaged or partly copied: {}. Copy them from your dump again if the game stops early.",
+                    odd.join("; ")
+                ))
+                .color(WARN),
+            );
+        } else if self.settings.game_dir.trim().is_empty() {
             ui.label(
                 RichText::new(
                     "Pick your game folder first. Your game files are only read, never changed.",
@@ -205,7 +219,7 @@ impl App {
         ui.label(RichText::new("Preset").strong());
         ui.horizontal_wrapped(|ui| {
             for preset in Preset::PICKABLE {
-                let selected = self.settings.preset == preset;
+                let selected = self.settings.preset() == preset;
                 let frame = egui::Frame::group(ui.style())
                     .fill(if selected {
                         Color32::from_rgb(0x1f, 0x3a, 0x2c)
@@ -238,24 +252,26 @@ impl App {
                 }
             }
         });
-        if self.settings.preset == Preset::Custom {
+        if self.settings.preset() == Preset::Custom {
             ui.label(
-                RichText::new("Custom: you changed a setting on the Performance page.").color(DIM),
+                RichText::new("Custom: your own mix (Game Options). A preset sets render scale, sync and threads only.").color(DIM),
             );
         }
         ui.add_space(14.0);
         ui.label(RichText::new(format!(
             "Upscaling: {}   Frame generation: {}",
-            match self.settings.upscaler {
+            match self.settings.upscaler() {
                 Upscaler::Fsr => "FSR",
                 Upscaler::DlssNative => "DLSS (native Streamline)",
                 Upscaler::DlssOptiScaler => "DLSS (OptiScaler)",
+                Upscaler::Off => "off (full resolution)",
             },
-            match self.settings.framegen {
-                FrameGen::Off => "off",
-                FrameGen::OptiScaler => "OptiScaler 2x (End key)",
-                FrameGen::SmoothMotion => "NVIDIA Smooth Motion",
-                FrameGen::DlssStreamline => "DLSS Frame Generation 2x",
+            match self.settings.framegen() {
+                FrameGen::Off => "off".to_owned(),
+                FrameGen::OpticalFlow => format!("Lightweight Optical Flow {}x (experimental)", self.settings.get("VICTORY_OFG_X").unwrap_or("2")),
+                FrameGen::OptiScaler => "OptiScaler 2x (End key)".to_owned(),
+                FrameGen::SmoothMotion => "NVIDIA Smooth Motion".to_owned(),
+                FrameGen::Dlss => format!("DLSS Frame Generation {}x", self.settings.get("VICTORY_FRAMEGEN_X").unwrap_or("2")),
             }
         )));
         ui.add_space(16.0);
@@ -285,192 +301,6 @@ impl App {
             .color(DIM)
             .small(),
         );
-    }
-
-    fn graphics_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Upscaling & frame generation");
-        ui.add_space(8.0);
-        ui.label(RichText::new("Upscaler").strong());
-        ui.radio_value(
-            &mut self.settings.upscaler,
-            Upscaler::Fsr,
-            "AMD FSR (default)",
-        );
-        note(
-            ui,
-            "Requires a compatible local AMD FidelityFX upscaler DLL.",
-        );
-        ui.radio_value(
-            &mut self.settings.upscaler,
-            Upscaler::DlssOptiScaler,
-            "NVIDIA DLSS (through OptiScaler)",
-        );
-        note(
-            ui,
-            "RTX cards. OptiScaler is downloaded and checked on first use; the DLSS library is taken from a game you \
-            have installed (Steam, Epic, Xbox app). If none is found, FSR is used.",
-        );
-        ui.radio_value(&mut self.settings.upscaler, Upscaler::DlssNative, "NVIDIA DLSS (native Streamline)");
-        if self.settings.upscaler == Upscaler::DlssNative {
-            egui::ComboBox::from_label("DLSS quality")
-                .selected_text(&self.settings.dlss_mode)
-                .show_ui(ui, |ui| {
-                    for (value, label) in [("ultraperformance", "Ultra Performance"), ("performance", "Performance"),
-                        ("balanced", "Balanced"), ("quality", "Quality"), ("dlaa", "DLAA")]
-                    {
-                        ui.selectable_value(&mut self.settings.dlss_mode, value.to_owned(), label);
-                    }
-                });
-            egui::ComboBox::from_label("DLSS model")
-                .selected_text(&self.settings.dlss_model)
-                .show_ui(ui, |ui| {
-                    for (value, label) in [("default", "Default"), ("j", "J"), ("k", "K"), ("l", "L"), ("m", "M")] {
-                        ui.selectable_value(&mut self.settings.dlss_model, value.to_owned(), label);
-                    }
-                });
-        }
-        ui.add_space(14.0);
-        ui.label(RichText::new("Frame generation (off by default)").strong());
-        note(
-            ui,
-            "Frame generation adds interpolated pictures between rendered gameplay frames. \
-            Low render rates can produce visible artifacts during fast motion.",
-        );
-        ui.radio_value(&mut self.settings.framegen, FrameGen::Off, "Off");
-        ui.radio_value(
-            &mut self.settings.framegen,
-            FrameGen::OptiScaler,
-            "OptiScaler frame generation (2x, End key toggles it in game)",
-        );
-        if self.settings.framegen == FrameGen::OptiScaler {
-            ui.indent("fg", |ui| {
-                ui.checkbox(
-                    &mut self.settings.framegen_at_start,
-                    "On from the start (otherwise press End in game)",
-                );
-            });
-        }
-        ui.add_enabled_ui(self.smooth_motion_available, |ui| {
-            ui.radio_value(
-                &mut self.settings.framegen,
-                FrameGen::SmoothMotion,
-                "NVIDIA Smooth Motion (experimental driver feature)",
-            );
-        });
-        if self.smooth_motion_available {
-            note(
-                ui,
-                "Asks for administrator rights at start; switched off again when the game ends. Measured on an \
-                RTX 4060 in the open world: no extra frames were shown, 12 instead of 19 pictures a second reached the \
-                screen, much more stutter. Here for anyone who wants to try it with their own driver.",
-            );
-        } else {
-            note(
-                ui,
-                "Needs a newer bin\\victory.exe (with the smooth-motion command).",
-            );
-        }
-        ui.radio_value(
-            &mut self.settings.framegen,
-            FrameGen::DlssStreamline,
-            "NVIDIA DLSS Frame Generation (Streamline, RTX 40/50)",
-        );
-        note(
-            ui,
-            "Uses the game's depth and motion vectors with native DLSS or FSR upscaling. NVIDIA Streamline is downloaded from NVIDIA's GitHub (276 MB, once) and checked on first use. Needs hardware-accelerated GPU scheduling on in Windows.",
-        );
-        if self.settings.framegen == FrameGen::DlssStreamline {
-            ui.checkbox(&mut self.settings.dlss_fg_at_start, "Enable at launch");
-            ui.add(egui::Slider::new(&mut self.settings.dlss_fg_multiplier, 2..=6).text("Requested multiplier"));
-            note(ui, "F1 can switch a prepared backend live. The driver limits the supported multiplier.");
-        }
-        ui.add_space(10.0);
-        ui.label(RichText::new("Multipliers above 2x: FSR frame generation and Smooth Motion are 2x only, and DLSS 3x/4x \
-            needs an RTX 50 card.").color(DIM).small());
-    }
-
-    fn performance_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Performance");
-        ui.label(RichText::new(format!("Preset: {}", self.settings.preset.name())).color(DIM));
-        ui.add_space(8.0);
-        ui.label(RichText::new("Render scale").strong());
-        ui.radio_value(
-            &mut self.settings.scale,
-            Scale::Half,
-            "Half (960x540 upscaled to 1080p): faster",
-        );
-        ui.radio_value(
-            &mut self.settings.scale,
-            Scale::TwoThirds,
-            "The game's own 2/3: sharper, about 15% slower",
-        );
-        ui.add_space(10.0);
-        ui.checkbox(&mut self.settings.menus_60, "Menus and videos at 60 fps");
-        note(
-            ui,
-            "Smoother menus. The 3D world runs as fast as your PC allows either way.",
-        );
-        ui.add_space(10.0);
-        ui.label(RichText::new("Speed-ups").strong());
-        ui.checkbox(
-            &mut self.settings.sync_in_place,
-            "Faster descriptor sync: compare in place",
-        );
-        ui.checkbox(
-            &mut self.settings.sync_fine,
-            "Faster descriptor sync: smaller jobs",
-        );
-        note(
-            ui,
-            "Both together measured about 2% faster in the open world; no change to the picture.",
-        );
-        ui.add_space(10.0);
-        ui.label(RichText::new("Worker threads").strong());
-        ui.add(
-            egui::Slider::new(&mut self.settings.draw_threads, 2..=16)
-                .text("draw-call translation threads (tested best: 6)"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.settings.landing_threads, 0..=16)
-                .text("landing threads (0: automatic)"),
-        );
-        note(
-            ui,
-            "More is not faster here: 8 draw threads measured slower than 6 in the prison and the open world.",
-        );
-        ui.add_space(10.0);
-        ui.label(RichText::new("Direct3D 12 Agility SDK").strong());
-        ui.horizontal(|ui| {
-            ui.radio_value(
-                &mut self.settings.agility,
-                Agility::Auto,
-                "Automatic (Windows 10 only)",
-            );
-            ui.radio_value(&mut self.settings.agility, Agility::On, "Always");
-            ui.radio_value(&mut self.settings.agility, Agility::Off, "Never");
-        });
-        ui.add_space(10.0);
-        ui.checkbox(
-            &mut self.settings.raytracing,
-            "Ray-traced shadows (experimental, much slower, uses the 2/3 scale)",
-        );
-        ui.add_space(10.0);
-        egui::CollapsingHeader::new("Advanced: more environment variables (for testers)").show(
-            ui,
-            |ui| {
-                note(ui, "One NAME=value a line, given to the game as they are.");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.settings.extra_env)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-            },
-        );
-        ui.add_space(10.0);
-        if ui.button("Back to the Balanced preset").clicked() {
-            self.settings.apply(Preset::Balanced);
-        }
     }
 
     fn tools_page(&mut self, ui: &mut egui::Ui) {
@@ -521,6 +351,22 @@ impl App {
         );
         ui.add_space(8.0);
         if ui
+            .add_enabled(free, egui::Button::new("Export saves (.zip)...").min_size(egui::vec2(300.0, 32.0)))
+            .clicked()
+            && let Some(destination) = rfd::FileDialog::new()
+                .set_title("Save the saves as")
+                .add_filter("zip", &["zip"])
+                .set_file_name("VIctoryUnified-saves.zip")
+                .save_file()
+        {
+            self.log.push(match saves::export(&self.root, &destination) {
+                Ok(n) => format!("Exported {n} save files to {}", destination.display()),
+                Err(e) => format!("Export failed: {e}"),
+            });
+        }
+        note(ui, "A .zip of every Story Mode slot; Import takes it back, here or on another PC.");
+        ui.add_space(8.0);
+        if ui
             .add_enabled(
                 free,
                 egui::Button::new("Check Resizable BAR").min_size(egui::vec2(300.0, 32.0)),
@@ -556,6 +402,10 @@ impl App {
             if self.busy() {
                 ui.spinner();
             }
+            if ui.small_button("Copy").on_hover_text("Copy every message to the clipboard").clicked() {
+                ui.ctx().copy_text(self.log.join("\n"));
+                self.log.push("Messages copied to the clipboard.".into());
+            }
             if ui.small_button("Clear").clicked() {
                 self.log.clear();
             }
@@ -573,20 +423,24 @@ impl App {
 
 /// One line of what the settings are.
 fn summary(s: &Settings) -> String {
+    let scale = match s.get("VICTORY_RENDER_SCALE").and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(v) if (v - 0.5).abs() < 1e-6 => "half".to_owned(),
+        Some(v) => format!("{v}"),
+        None => "2/3".to_owned(),
+    };
+    let cap = match s.get("VICTORY_FRAME_INTERVAL_MS").map(str::trim) {
+        None | Some("33.333") => "30 fps".to_owned(),
+        Some("16.667") => "60 fps".to_owned(),
+        Some("8.333") => "120 fps".to_owned(),
+        Some("1") => "no".to_owned(),
+        Some(v) => format!("{v} ms"),
+    };
+    let on = |name| s.get(name).is_some_and(|v| v.trim() == "1");
     format!(
-        "{} scale, {} draw threads{}{}{}",
-        match s.scale {
-            Scale::Half => "half",
-            Scale::TwoThirds => "2/3",
-        },
-        s.draw_threads,
-        if s.sync_in_place || s.sync_fine {
-            ", fast sync"
-        } else {
-            ""
-        },
-        if s.menus_60 { ", 60 fps menus" } else { "" },
-        if s.raytracing { ", ray tracing" } else { "" },
+        "{scale} scale, {} draw threads{}, {cap} cap{}",
+        s.get("VICTORY_THIN_THREADS").unwrap_or("8"),
+        if on("VICTORY_SYNC_IN_PLACE") || on("VICTORY_SYNC_FINE") { ", fast sync" } else { "" },
+        if on("VICTORY_BVH_BUILDER") { ", ray tracing" } else { "" },
     )
 }
 
@@ -618,8 +472,15 @@ impl eframe::App for App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.page {
                     Page::Play => self.play_page(ui),
-                    Page::Graphics => self.graphics_page(ui),
-                    Page::Performance => self.performance_page(ui),
+                    Page::GameOptions => {
+                        let cx = game_options::Context {
+                            root: &self.root,
+                            game_running: self.game_running,
+                            smooth_motion_available: self.smooth_motion_available,
+                            log: &mut self.log,
+                        };
+                        game_options::show(ui, &mut self.settings, &mut self.options, cx);
+                    }
                     Page::Tools => self.tools_page(ui),
                 });
         });

@@ -72,6 +72,12 @@ pub fn run(
     } else {
         false
     };
+    // Native DLSS makes the title use its FSR renderer every time (renderer 7) and
+    // takes its upscale dispatches (`victory_hle::modules::fidelityfx_interpose`).
+    // Without the PC FidelityFX DLL the title's own shipping FSR4 makes the context,
+    // at the only sizes it accepts; DLSS upscales at the sizes asked. Issue #3's
+    // crash bundle (native DLSS on, `os error 126`, 0xc0000094 at +0x28f03e8) was
+    // this context failing at other sizes, with nothing taking the dispatches.
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -103,6 +109,21 @@ pub fn run(
     let images = cfg.cache_subdir(&image_cache)?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
 
+    // FSR needs the PC FidelityFX DLL: the console's FSR 4 does not run here, and
+    // without either the title's FSR upscaler divides by a jitter phase count of 0
+    // (issue #3, `0xc0000094` at +0x28f03e8 when the story loads). Then the
+    // title's own upscaler is used, unless `VICTORY_OWN_UPSCALER` says otherwise.
+    // (Native DLSS takes the FSR renderer's dispatches itself: not then.)
+    if execute
+        && !native_dlss
+        && std::env::var_os("VICTORY_OWN_UPSCALER").is_none()
+        && !victory_hle::modules::fidelityfx::enabled()
+    {
+        // SAFETY: as above, before the title or the GPU is started.
+        unsafe { std::env::set_var("VICTORY_OWN_UPSCALER", "1") };
+        println!("upscaler       the game's own: no PC FidelityFX DLL (VICTORY_FSR_DLL) for FSR");
+        eprintln!("VIctory: no usable PC FidelityFX DLL: the game's own upscaler is used instead of FSR (VICTORY_OWN_UPSCALER=1)");
+    }
     let image = if native_dlss || output_1440 {
         victory_loader::load_prescaled(&prepared, &images)?
     } else {
@@ -211,7 +232,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title's FidelityFX calls go through ours when DLSS or frame generation
+    // is on (bound as before otherwise): DLSS takes the upscale dispatches.
+    let interposed = victory_hle::modules::fidelityfx_interpose::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -258,6 +282,8 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     crate::scripthook_host::start(title_dir, image.base(), image.info().size_of_image as u64, image.info().timestamp);
+    // The game's parameter table: dump and overrides, opt-in (`params`).
+    crate::params::start(image.base(), hash.starts_with("b99f876b74d4a77f"));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

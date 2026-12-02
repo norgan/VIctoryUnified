@@ -9,6 +9,8 @@ mod inspect;
 mod replay;
 mod run;
 #[cfg(windows)]
+mod params;
+#[cfg(windows)]
 mod scripthook_host;
 mod shader;
 mod session_settings;

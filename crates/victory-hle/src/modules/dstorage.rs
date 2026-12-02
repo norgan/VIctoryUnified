@@ -1497,10 +1497,21 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// Resolve local format tables only if a title requests BCPack decoding.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let path = if let Some(path) = std::env::var_os("VICTORY_BCPACK_TABLES").filter(|v| !v.is_empty()) {
+        std::path::PathBuf::from(path)
+    } else {
+        victory_core::Config::load()
+            .map_err(|e| e.to_string())?
+            .data_dir
+            .join("bcpack-tables.bin")
+    };
+    let bytes = std::fs::read(&path).map_err(|e| {
+        format!("{}: {e}; set VICTORY_BCPACK_TABLES to an authorized local table file", path.display())
+    })?;
+    Tables::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.

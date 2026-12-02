@@ -57,11 +57,17 @@ pub fn apply(cli: &[String], explicit_console: Option<&str>) -> anyhow::Result<(
         key.starts_with("VICTORY_").then_some((key, value))
     }));
     let path = file();
-    let saved = match path.as_ref().map(std::fs::read_to_string) {
+    // `VICTORY_SETTINGS_MENU=0` (the launcher's Options page): no F1 menu, and its
+    // file is not read, so every setting comes from one place.
+    let menu_off = external.get("VICTORY_SETTINGS_MENU").is_some_and(|v| v.trim() == "0");
+    let saved = match path.as_ref().filter(|_| !menu_off).map(std::fs::read_to_string) {
         Some(Ok(text)) => pairs(text.trim_start_matches('\u{feff}')),
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => Values::new(),
     };
+    if menu_off {
+        println!("settings       from the launcher (F1 menu off; its file is not read)");
+    }
     #[cfg(windows)]
     victory_hle::remember_launch_environment();
     let defaults = external.remove("VICTORY_LAUNCH_DEFAULTS")

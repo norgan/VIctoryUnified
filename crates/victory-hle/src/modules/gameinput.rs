@@ -176,6 +176,16 @@ fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
+/// Whether host controllers are kept from the title. With one pad (the default)
+/// they are merged into it with mouse and keyboard, so a controller and the
+/// keyboard both play. With a pad per device a host pad would take the
+/// keyboard's stand-in away, so with mouse and keyboard on they stay hidden.
+/// (Until 5.0.0 they were hidden whenever mouse and keyboard was on: no
+/// controller worked unless `VICTORY_MNK=0`.)
+fn host_pads_hidden(mnk: bool, one_pad: bool) -> bool {
+    mnk && !one_pad
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -1224,7 +1234,7 @@ mod host {
                 }
             }
             if open { return Some(PadState::default()); }
-            if super::mnk::enabled() { return None; }
+            if super::host_pads_hidden(super::mnk::enabled(), super::one_pad()) { return None; }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1603,6 +1613,16 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// A controller plays beside mouse and keyboard in the one pad (it was hidden
+    /// whenever mouse and keyboard was on); only a pad per device keeps it out then.
+    #[test]
+    fn controllers_play_beside_mouse_and_keyboard() {
+        assert!(!host_pads_hidden(true, true));
+        assert!(!host_pads_hidden(false, true));
+        assert!(!host_pads_hidden(false, false));
+        assert!(host_pads_hidden(true, false));
     }
 
     #[test]

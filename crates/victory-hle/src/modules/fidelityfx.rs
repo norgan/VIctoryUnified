@@ -40,9 +40,12 @@ fn path() -> Option<std::path::PathBuf> {
         .map(Into::into)
 }
 
-/// Whether the redirect is on.
+/// Whether the redirect is on: asked for, and the PC DLL loads. A DLL that
+/// is missing or does not load leaves the title's own FidelityFX in place
+/// (issue #3: with every call failing, the title's jitter phase count stayed
+/// 0 and its upscaler divided by it, `0xc0000094` before the world).
 pub fn enabled() -> bool {
-    path().is_some()
+    path().is_some() && api().is_some()
 }
 
 /// Whether the title's `file` is answered by the redirect instead of being
@@ -62,6 +65,13 @@ const CREATE_BACKEND_DX12: u64 = 0x2;
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const DISPATCH_GENERATE_REACTIVE_MASK: u64 = 0x1_0002;
+/// `ffx_upscale.h`'s reactive mask dispatch (`..._UPSCALE_GENERATEREACTIVEMASK`).
+/// (0x10002 above is kept as it was: in the SDK it is a query's type, which
+/// never reaches `ffxDispatch`.)
+const DISPATCH_GENERATE_REACTIVE_MASK_SDK: u64 = 0x1_0006;
+/// `ffxQueryDescUpscaleGetJitterPhaseCount` (the game's own call at
+/// RVA 0x28ef30f writes the count it divides by later, at 0x28f03e8).
+pub(crate) const QUERY_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 
 // (From shuffl3r/victory-nvidia, GPL-3.0-or-later: the upscaler's descriptions,
 // for DLSS Frame Generation through Streamline, `victory_gpu::streamline`.)
@@ -174,7 +184,12 @@ fn api() -> Option<&'static Api> {
                 Some(api)
             }
             Err(error) => {
-                tracing::error!(path = %path.display(), %error, "the PC FidelityFX DLL");
+                // Said on the console too: this is decided before logging may be set up.
+                eprintln!(
+                    "fidelityfx     {}: {error}; the game's own FSR is used instead",
+                    path.display()
+                );
+                tracing::warn!(path = %path.display(), %error, "the PC FidelityFX DLL did not load: the title's own FidelityFX runs");
                 None
             }
         }
@@ -384,7 +399,52 @@ extern "system" fn ffxConfigure(context: *mut *mut c_void, desc: *mut u8) -> u32
 }
 
 extern "system" fn ffxQuery(context: *mut *mut c_void, desc: *mut u8) -> u32 {
-    with_host_device("query", context, desc, |api| api.query)
+    let code = with_host_device("query", context, desc, |api| api.query);
+    // SAFETY: a title description, if any: its type first.
+    if !desc.is_null() && unsafe { desc.cast::<u64>().read_unaligned() } == QUERY_JITTER_PHASE_COUNT {
+        // SAFETY: `ffxQueryDescUpscaleGetJitterPhaseCount`: render width at
+        // 16, display width at 20, the count's address at 24.
+        unsafe { ensure_phase_count(desc, code) };
+    }
+    code
+}
+
+/// The title divides its frame counter by the jitter phase count it asks
+/// for (`frame % count`): a count the host DLL did not give is made FSR's
+/// own, `ceil(8 * (display / render)^2)`, never 0.
+///
+/// # Safety
+/// `desc` is a jitter phase count query the title passed.
+pub(crate) unsafe fn ensure_phase_count(desc: *mut u8, code: u32) {
+    // SAFETY: forwarded from the caller.
+    let (render, shown, out) = unsafe {
+        (
+            desc.add(16).cast::<i32>().read_unaligned(),
+            desc.add(20).cast::<i32>().read_unaligned(),
+            desc.add(24).cast::<*mut i32>().read_unaligned(),
+        )
+    };
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the title's out pointer.
+    let got = unsafe { out.read_unaligned() };
+    if code == OK && got > 0 {
+        return;
+    }
+    let count = phase_count(render, shown);
+    tracing::warn!(code, got, render, display = shown, count, "FidelityFX jitter phase count: the host DLL gave none, FSR's own used");
+    // SAFETY: as above.
+    unsafe { out.write_unaligned(count) };
+}
+
+/// FSR's jitter phase count for these widths (8 at the same size), at least 1.
+fn phase_count(render: i32, display: i32) -> i32 {
+    if render <= 0 || display <= 0 {
+        return 8;
+    }
+    let ratio = display as f32 / render as f32;
+    ((8.0 * ratio * ratio).ceil() as i32).max(1)
 }
 
 /// `FfxApiResourceState` to the D3D12 resource state it means.
@@ -446,7 +506,7 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
     let ty = unsafe { desc.cast::<u64>().read_unaligned() };
     let resources: &[(usize, bool)] = match ty {
         DISPATCH_UPSCALE => &UPSCALE,
-        DISPATCH_GENERATE_REACTIVE_MASK => &REACTIVE_MASK,
+        DISPATCH_GENERATE_REACTIVE_MASK | DISPATCH_GENERATE_REACTIVE_MASK_SDK => &REACTIVE_MASK,
         _ => {
             // SAFETY: the PC DLL's export; nothing here names console objects.
             return unsafe { (api.dispatch)(context, desc) };
@@ -529,6 +589,28 @@ mod tests {
         assert_eq!(d3d12_state(1), 0x8);
         assert_eq!(d3d12_state((1 << 1) | (1 << 2)), 0xc0);
         assert_eq!(d3d12_state((1 << 3) | (1 << 1)), 0x840);
+    }
+
+    #[test]
+    fn jitter_phase_count_is_never_zero() {
+        assert_eq!(phase_count(960, 1920), 32);
+        assert_eq!(phase_count(1280, 1920), 18);
+        assert_eq!(phase_count(1920, 1920), 8);
+        assert_eq!(phase_count(0, 1920), 8);
+        // A count the host did not write (still 0) becomes FSR's own.
+        let mut out = 0i32;
+        let mut desc = [0u8; 32];
+        desc[..8].copy_from_slice(&QUERY_JITTER_PHASE_COUNT.to_le_bytes());
+        desc[16..20].copy_from_slice(&960i32.to_le_bytes());
+        desc[20..24].copy_from_slice(&1920i32.to_le_bytes());
+        desc[24..32].copy_from_slice(&(&raw mut out as usize).to_le_bytes());
+        // SAFETY: a jitter phase count query of ours, its out pointer to `out`.
+        unsafe { ensure_phase_count(desc.as_mut_ptr(), ERROR) };
+        assert_eq!(out, 32);
+        // One the host gave is kept.
+        out = 12;
+        unsafe { ensure_phase_count(desc.as_mut_ptr(), OK) };
+        assert_eq!(out, 12);
     }
 
     #[test]

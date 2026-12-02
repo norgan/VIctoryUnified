@@ -1271,6 +1271,9 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    // Texture quality (`VICTORY_TEXTURE_DROP_LEVELS`): big textures begin that many
+    // levels further down. Views of them show from there (`from_base`).
+    let first = first.max(dropped_levels(desc.width, desc.height, u32::from(desc.mip_levels), drop_levels()));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1294,6 +1297,42 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         base -= 1;
     }
     base
+}
+
+/// Texture quality: how many of the largest levels of the big textures the title
+/// fills are left out of their host copies (`VICTORY_TEXTURE_DROP_LEVELS=1` or `2`;
+/// 0, the default: none). Each level left out is a quarter of the memory, the
+/// reading and the upload of what remains. With [`held_only`] only.
+#[cfg(windows)]
+pub(crate) fn drop_levels() -> u32 {
+    static LEVELS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVELS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TEXTURE_DROP_LEVELS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        let levels = asked.min(2);
+        if levels > 0 {
+            tracing::info!(levels, held_only = held_only(), "texture quality: the largest levels of big textures are left out (VICTORY_TEXTURE_DROP_LEVELS)");
+        }
+        if held_only() { levels } else { 0 }
+    })
+}
+
+/// The smallest side a texture keeps after levels are dropped.
+const KEEP_SIDE: u64 = 256;
+
+/// How many of the largest of `mips` levels of a `width` x `height` texture to
+/// leave out for `asked` ([`drop_levels`]): none of a texture with fewer than
+/// three levels, and never so many that its smaller side goes under [`KEEP_SIDE`]
+/// (small textures, lookup tables and noise are read whole).
+pub(crate) fn dropped_levels(width: u64, height: u32, mips: u32, asked: u32) -> u32 {
+    if asked == 0 || mips < 3 {
+        return 0;
+    }
+    let side = width.min(u64::from(height));
+    let mut levels = asked.min(2).min(mips - 2);
+    while levels > 0 && (side >> levels) < KEEP_SIDE {
+        levels -= 1;
+    }
+    levels
 }
 
 /// The bytes of title memory a placed texture with the resource description
@@ -1600,9 +1639,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            // No view seen yet: from level 0, which is the level texture
+            // quality leaves out of big textures (0 without it, as before).
+            base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -2732,7 +2771,8 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // Flag 4: `ALLOW_UNORDERED_ACCESS`; without it shaders cannot write the buffer.
+        crate::shadow::register(at, resource.data() as u64, desc.width, desc.flags & 4 != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3320,6 +3360,26 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn texture_quality_drops_levels_of_big_textures_only() {
+        // Off: nothing.
+        assert_eq!(dropped_levels(4096, 4096, 13, 0), 0);
+        // A 4K texture: one or two levels (2048, 1024 left).
+        assert_eq!(dropped_levels(4096, 4096, 13, 1), 1);
+        assert_eq!(dropped_levels(4096, 4096, 13, 2), 2);
+        // Never more than two, whatever is asked.
+        assert_eq!(dropped_levels(4096, 4096, 13, 9), 2);
+        // A 512 texture keeps 256: one level at most.
+        assert_eq!(dropped_levels(512, 512, 10, 2), 1);
+        // The smaller side counts: 2048 x 256 is left whole.
+        assert_eq!(dropped_levels(2048, 256, 12, 2), 0);
+        // Small textures, and textures with fewer than three levels, are read whole.
+        assert_eq!(dropped_levels(256, 256, 9, 2), 0);
+        assert_eq!(dropped_levels(4096, 4096, 2, 2), 0);
+        // At least two levels always remain.
+        assert_eq!(dropped_levels(8192, 8192, 3, 2), 1);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

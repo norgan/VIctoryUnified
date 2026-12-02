@@ -10,7 +10,7 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! loaded into [`Tables`] from a local input file at runtime.
 
 use std::fmt;
 
@@ -119,11 +119,6 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VIctory ships with.
-    pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
-    }
-
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
@@ -1163,11 +1158,6 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_shipped_tables_parse() {
-        assert!(super::Tables::builtin().is_ok());
-    }
-
     use super::*;
 
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
@@ -1391,7 +1381,7 @@ mod tests {
     }
 
     /// The window table finds the bucket a scan of the starts finds, for
-    /// every slot of every model, in the shipped tables and in ours (whose
+    /// every slot of every model, in our synthetic tables (whose
     /// buckets are wide) and in tables whose buckets are one slot wide.
     #[test]
     fn bucket_lookup_matches_a_scan_of_the_starts() {
@@ -1406,7 +1396,6 @@ mod tests {
             }
         }
         for t in [
-            Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
             Tables::parse(&narrow).unwrap(),
         ] {
@@ -1452,13 +1441,10 @@ mod tests {
     }
 
     /// A payload step decodes the symbol and state the first version did, for
-    /// every model and slot of the shipped tables and ours, at assorted states.
+    /// every model and slot of synthetic tables, at assorted states.
     #[test]
     fn payload_step_matches_the_reference_decode() {
-        for t in [
-            Tables::builtin().unwrap(),
-            Tables::parse(&tables()).unwrap(),
-        ] {
+        for t in std::iter::once(Tables::parse(&tables()).unwrap()) {
             for model in 0..MODELS as u8 {
                 for high in [0x100u32, 0x1234, 0xffff] {
                     for slot in 0..1u32 << 16 {
@@ -1597,8 +1583,10 @@ mod tests {
     /// A dictionary entry stands in for a block the decoder made: a set with
     /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
     #[test]
+    #[ignore = "needs an authorized local table file"]
     fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
+        let local = std::env::var_os("VICTORY_BCPACK_TABLES").expect("VICTORY_BCPACK_TABLES");
+        let t = Tables::parse(&std::fs::read(local).unwrap()).unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
